@@ -44,6 +44,24 @@ and order. Each page keeps its own snapshot and remains part of the result set. 
 pages can overlap or miss rows if the source changes. The cap is 5,000 rows per call
 and 1,000,000 rows for the starting offset. Narrow the filters if you reach that offset.
 
+On New York City’s portal, paging by `:id` has not always worked. On 2026-11-23, requests
+ordered by `:id` returned HTTP 500 or timed out on Citywide Payroll (`k397-673e`, filtered to
+one agency and fiscal year) and on the Capital Projects Dashboard tables (`fb86-vt7u`,
+`95tx-snak`, `qj5n-h5qp`). One unpaged request per fiscal year, with a `limit` above the
+year’s row count, worked. On 2026-12-14 the same kind of paged requests succeeded in 0.7 to 3.5
+seconds, so the failures come and go. If a paged request fails, split the request by a filter,
+such as one fiscal year per call, so that each part fits in one page, and check each part’s
+count against a `count(*)` query.
+
+Some filters make the portal read every row. On New York City’s 311 table (`erm2-nwe9`) on
+2026-12-14, a count with `upper(incident_address) like '%1515 GRAND CONCOURSE%'` took 85.8
+seconds, longer than the 60-second upstream deadline, and the same count with
+`incident_address='1515 GRAND CONCOURSE'` took 0.4 seconds. Both found 1,052 rows. On
+2026-11-27, `upper()` and `like '%…%'` queries took 14 to 30 seconds or timed out on 311, HPD
+complaints, parking tickets, DOB filings and property assessments, while exact matches
+returned in 1 to 3 seconds. On large tables, filter on exact values, a date range or a prefix,
+and use `full_text` for loose matching.
+
 For `IN (...)` filters, the `where` clause can hold up to 8,000 characters. Batch size
 depends on the length of the IDs and how many rows each ID can match. Start with small
 batches and page through each batch if it reaches the row ceiling.
@@ -129,13 +147,21 @@ identifier before you cite or total amounts. The tool checks the awards on the s
 first page. If USAspending reports more pages, the tool marks the result partial even if
 none of the awards on that page pass the check.
 
-## New York City contracts
+## New York City contracts and payments
 
-`search_nyc_contracts` searches the contracts of New York City agencies on [Checkbook NYC](https://www.checkbooknyc.com/), the City Comptroller’s site. It filters by a full contract ID, the agency’s three-digit code, a vendor code, or the city fiscal year in which contracts were registered, for registered or pending contracts and for expense, revenue, or all contracts. Rows give the vendor, agency, purpose, original and current amounts, amount spent, version, start, end, and registration dates, award method, contract type, and procurement ID (PIN), in Checkbook’s own field names.
+`search_nyc_contracts` searches the contracts of New York City agencies on [Checkbook NYC](https://www.checkbooknyc.com/), the City Comptroller’s site. It filters by a full contract ID, a procurement ID (PIN), the agency’s three-digit code, a vendor code, or the city fiscal year in which contracts were registered, for registered or pending contracts and for expense, revenue, or all contracts. Rows give the vendor, agency, purpose, original and current amounts, amount spent, version, start, end, and registration dates, award method, contract type, and procurement ID (PIN), in Checkbook’s own field names.
+
+`search_nyc_spending` searches the payments of New York City agencies on Checkbook NYC: checks and electronic transfers, by full contract ID, the start of the payee’s name, the agency’s three-digit code, and the city fiscal year in which the payment was issued. Rows give the issue date, amount, payee, contract ID, agency, department, budget code, expense category, spending category, capital project and document ID, in Checkbook’s own field names, as the [spending interface reference](https://github.com/NYCComptroller/Checkbook/blob/master/source/web/modules/custom/checkbook_api/src/HTMLDocumenation/spending.html) lists them. Without a contract ID, a fiscal year is required: on 2026-12-06 a search by payee and agency over all years timed out on Checkbook’s side (SQLSTATE 57014), and on 2026-12-14 a payee search within one fiscal year took 20 seconds. The server waits up to 60 seconds for Checkbook, which took 4 to 31 seconds a request on 2026-12-14.
 
 The server reads one path, `/api` on `www.checkbooknyc.com`, which takes an XML request body by POST and answers in XML, as the [interface reference](https://github.com/NYCComptroller/Checkbook/blob/master/source/web/modules/custom/checkbook_api/src/HTMLDocumenation/contracts.html) in the Comptroller’s repository describes. It needs no key, never follows a redirect, runs one lookup at a time per process with at least one second between requests, and pauses for 60 seconds after HTTP 429. Every value a caller gives passes a strict pattern and is escaped before it enters the request body. The response records that body as the query, since there is no rerunnable link. An answer that is not the interface’s XML is reported as the source being unavailable, and nothing is retried.
 
 Checkbook matches a contract ID as the start of an ID, so the tool keeps exact matches only. The interface has no vendor name filter. `vendor_name` keeps the rows, among those the other filters return, whose vendor name holds the words as whole words (the subcontractor’s name on a subcontractor row), and the answer lists the distinct vendor names it kept. With `vendor_name`, each call checks up to 2,000 rows and returns at most `limit` matches; when it reaches `limit` first, the next page starts at the row after the last match. A vendor code matches the vendor as a prime vendor or as a subcontractor. Registered expense contracts fill one row for the prime vendor and one for each subcontractor, so contracts are counted by distinct ID. Without a fiscal year, each contract shows its latest registered version; with one, the rows are contracts registered that year as they stood then. The interface does not list a contract’s amendments one by one, and it reports no update time. When Checkbook counts more rows than one call reads, the answer is partial and gives `next_query_args` with the offset of the next page.
+
+Checkbook keeps only a contract’s current version, sometimes under the base PIN and sometimes under an amendment suffix such as A002, and its `pin` criterion is an exact match. On 2026-12-14, PIN 00226W0002001A002 found contract CT100220268801960 at version 12 and its base 00226W0002001 found nothing, while 85626W0045001 found CT185620268807164 at version 5 under the base PIN; a lower-case PIN found nothing. So `pin` tries a base PIN as given and then with the suffixes A001 to A006, one request each and at least a second apart, and stops at the first form that has rows; a suffixed PIN is tried as given. Of 91 registered PINs a newsroom looked up on 2026-12-06, 30 were current under the base PIN and 61 under a suffix, the highest A004. A PIN found in no form may have a later suffix, belong to a purchase order that was never registered, or still be pending. Amendments approved in City Record hearings may not show yet: on 2026-12-06 two such contracts still showed their original amounts.
+
+Payments carry the contract ID, not the PIN. Checkbook matches `payee_name` without regard to capitals at the start of the payee’s name: on 2026-12-14, WINGGLEE and wingglee each found the same 28 payments to WINGGLEE LLC (Fire Department, fiscal 2025), and GLEE found none. A later word in the name is not reliable: PERFORMANCES, the second word of GREAT PERFORMANCES, counted 20 rows for the Mayor’s Office in fiscal 2025 and returned none, and the tool reports such an answer as unusable and asks for the start of the name. The payee name is the name Checkbook paid, which can differ from the vendor name in a City Record notice: on 2026-12-06 an award to HMD Lawn Service LLC was paid as HMD Construction Group LLC. Spending rows come largest amount first (the interface sorts by amount, then line item). Rows with `sub_vendor` Yes are payments to a subcontractor under the prime in `associated_prime_vendor`, with `document_id` and the expense category N/A, so they are totaled apart from the city’s own payments. Without a spending category the rows cover every category, payroll included.
+
+Checkbook sits behind a bot wall. In November 2026, requests sent in parallel met an Incapsula HTTP 403, while requests sent one at a time with a pause worked. Both tools share one queue per process, one request at a time and at least one second apart, so do not run several copies of the server against Checkbook at once, and report a 403 instead of retrying.
 
 ## State legislature bills
 
